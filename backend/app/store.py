@@ -31,19 +31,32 @@ class Store:
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
-    def edit(self, module):
+    def transaction(self, modules):
+        """在一个 SQLite 事务里同时读写多个业务模块。
+
+        释读稿确认会同时改写 transcript 与 version_diff：前者标记替代关系，
+        后者给已受理的旧申请登记冲突。两个模块必须在同一事务内提交，否则
+        断线重试时会出现“稿已被替代但旧申请仍未登记冲突”的半完成状态。
+        """
+        names = list(dict.fromkeys(modules))
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {name: self.read(db, name) for name in names}
+            token = self.active.set((db, records))
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield records
+                for name in names:
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(records[name], ensure_ascii=False), name),
+                    )
             finally:
                 self.active.reset(token)
+
+    @contextmanager
+    def edit(self, module):
+        with self.transaction([module]) as records:
+            yield records[module]
 
     @staticmethod
     def read(db, module):
@@ -58,13 +71,22 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records = active
+            if module in records:
+                return records[module]
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
     def find(self, module, entry_id):
         return next((row for row in self.rows(module) if row["id"] == entry_id), None)
+
+    def append(self, module, entry):
+        """追加一条记录并分配递增 id；调用方须已处于该模块的写事务中。"""
+        rows = self.rows(module)
+        entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1, **entry}
+        rows.append(entry)
+        return entry
 
     def overview(self):
         with closing(self.connect()) as db:

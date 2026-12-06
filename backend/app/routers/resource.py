@@ -85,14 +85,20 @@ def get_entry(module: str, entry_id: int) -> dict[str, Any]:
 @router.post("/{module}", response_model=ActionResult)
 def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     service = require_service(module)
-    entry, missing = service.create_entry(payload.values)
-    if missing:
-        return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
+    entry, problems = service.create_entry(payload.values)
+    if problems:
+        # 领域服务既可能返回缺失的字段名，也可能返回完整的校验说明。
+        known = set(service.REQUIRED_FIELDS) | set(service.LIST_FIELDS)
+        fields = [item for item in problems if item in known]
+        messages = [item for item in problems if item not in known]
+        parts = [f"缺少必填字段：{'、'.join(fields)}"] if fields else []
+        parts.extend(messages)
+        return ActionResult(ok=False, message="；".join(parts))
     return ActionResult(ok=True, message=f"{service.ENTITY}已登记", entry=entry)
 
 
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    entry, message = service.run_action(entry_id, payload.action.strip(), payload.values)
     return ActionResult(ok=entry is not None, message=message, entry=entry)
